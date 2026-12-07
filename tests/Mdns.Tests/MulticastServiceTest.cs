@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -8,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Makaretu.Dns;
+
+using Microsoft.Extensions.Logging;
 
 namespace Makaretu.Mdns;
 
@@ -807,5 +810,338 @@ public class MulticastServiceTest
         await mdns.OnDnsMessage(udp);
 
         await Assert.That(malformedMessage).IsEqualTo(msg);
+    }
+
+    [Test]
+    public async Task Start_AfterDispose_Throws()
+    {
+        var mdns = new MulticastService();
+        mdns.Dispose();
+
+        await Assert.That(() => mdns.Start(TestContext.Current!.Execution.CancellationToken)).Throws<ObjectDisposedException>();
+    }
+
+    [Test]
+    public async Task Dispose_InDiscoveredHandler_StartThrows()
+    {
+        var mdns = new MulticastService();
+        try
+        {
+            var called = false;
+            mdns.NetworkInterfaceDiscovered = _ =>
+            {
+                called = true;
+                mdns.Dispose();
+                return Task.CompletedTask;
+            };
+
+            await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+            await Assert.That(called).IsTrue();
+            await Assert.That(() => mdns.Start(TestContext.Current!.Execution.CancellationToken)).Throws<ObjectDisposedException>();
+        }
+        finally
+        {
+            mdns.Dispose();
+        }
+    }
+
+    [Test]
+    public async Task DiscoveredHandlerError_IsLogged()
+    {
+        var factory = new RecordingLoggerFactory();
+        using var mdns = new MulticastService(loggerFactory: factory);
+        mdns.NetworkInterfaceDiscovered = _ => throw new InvalidOperationException("test");
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(factory.EventIds).Contains(18);
+    }
+
+    [Test]
+    public async Task StopInFilter_NoDiscovered_NextStartWorks()
+    {
+        MulticastService mdns = null;
+        var stopInFilter = true;
+        var discovered = 0;
+
+        // ReSharper disable AccessToModifiedClosure
+        mdns = new MulticastService(nics =>
+        {
+            if (stopInFilter)
+            {
+                mdns!.Stop();
+                // Stop clears the handler. Set it again, so that only the session check stops the event.
+                mdns.NetworkInterfaceDiscovered = CountHandler;
+            }
+
+            return nics;
+        });
+        // ReSharper restore AccessToModifiedClosure
+        using var disposable = mdns;
+        mdns.NetworkInterfaceDiscovered = CountHandler;
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(discovered).IsEqualTo(0);
+
+        stopInFilter = false;
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(discovered).IsGreaterThanOrEqualTo(1);
+        return;
+
+        Task CountHandler(NetworkInterfaceEventArgs _)
+        {
+            discovered++;
+            return Task.CompletedTask;
+        }
+    }
+
+    [Test]
+    public async Task FilterThrows_Logged_NextStartWorks()
+    {
+        var factory = new RecordingLoggerFactory();
+        var fail = true;
+        // ReSharper disable once AccessToModifiedClosure
+        using var mdns = new MulticastService(nics => fail ? throw new InvalidOperationException("test") : nics, factory);
+        var discovered = 0;
+        mdns.NetworkInterfaceDiscovered = CountHandler;
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(factory.EventIds).Contains(8);
+        await Assert.That(discovered).IsEqualTo(0);
+
+        fail = false;
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(discovered).IsGreaterThanOrEqualTo(1);
+        return;
+
+        Task CountHandler(NetworkInterfaceEventArgs _)
+        {
+            discovered++;
+            return Task.CompletedTask;
+        }
+    }
+
+    [Test]
+    public async Task StopStart_InDiscoveredHandler()
+    {
+        var mdns = new MulticastService();
+        try
+        {
+            var restarted = false;
+            var discoveredAgain = false;
+            mdns.NetworkInterfaceDiscovered = async _ =>
+            {
+                if (restarted)
+                    return;
+
+                restarted = true;
+                mdns.Stop();
+                mdns.NetworkInterfaceDiscovered = _ =>
+                {
+                    discoveredAgain = true;
+                    return Task.CompletedTask;
+                };
+                await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+            };
+
+            await mdns.Start(TestContext.Current!.Execution.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10));
+
+            await Assert.That(restarted).IsTrue();
+            await Assert.That(discoveredAgain).IsTrue();
+        }
+        finally
+        {
+            mdns.Dispose();
+        }
+    }
+
+    [Test]
+    public async Task Logger_IsUsed()
+    {
+        var factory = new RecordingLoggerFactory();
+        using var mdns = new MulticastService(loggerFactory: factory);
+
+        await mdns.OnDnsMessage(new UdpReceiveResult([0xff], new IPEndPoint(IPAddress.Loopback, 5353)));
+
+        await Assert.That(factory.EventIds).Contains(9);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressRemoved()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1", "fe80::1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "10.0.0.1")];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, [], [])).IsTrue();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_ScopeIdChanged()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "fe80::1%1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "fe80::1%2")];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, [], [])).IsTrue();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_NoChange()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a"), Nic("b")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a"), Nic("b")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsFalse();
+
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed).IsEmpty();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_SingleUnchanged()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsFalse();
+
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed).IsEmpty();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddedAndRemoved()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a"), Nic("b")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("b"), Nic("c")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["c"]);
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_FromAndToEmpty()
+    {
+        List<MulticastService.NetworkInterfaceState> nics = [Nic("a"), Nic("b")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces([], nics, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["a", "b"]);
+        await Assert.That(removed).IsEmpty();
+
+        added.Clear();
+        await Assert.That(MulticastService.CompareNetworkInterfaces(nics, [], added, removed)).IsTrue();
+
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a", "b"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AllReplaced()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("b")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["b"]);
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_IdIsCaseSensitive()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("A")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["A"]);
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressChanged()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "10.0.0.2")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        var changed = MulticastService.CompareNetworkInterfaces(known, current, added, removed);
+
+        await Assert.That(changed).IsTrue();
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed).IsEmpty();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressOrderIgnored()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1", "fe80::1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "fe80::1", "10.0.0.1")];
+
+        var changed = MulticastService.CompareNetworkInterfaces(known, current, [], []);
+
+        await Assert.That(changed).IsFalse();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressAdded()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "10.0.0.1", "fe80::1")];
+
+        var changed = MulticastService.CompareNetworkInterfaces(known, current, [], []);
+
+        await Assert.That(changed).IsTrue();
+    }
+
+    private static MulticastService.NetworkInterfaceState Nic(string id, params string[] addresses) =>
+        new(new FakeNic(id), Array.ConvertAll(addresses, IPAddress.Parse));
+
+    private sealed class FakeNic(string id) : NetworkInterface
+    {
+        public override string Id => id;
+    }
+
+    private sealed class RecordingLoggerFactory : ILoggerFactory, ILogger
+    {
+        public ConcurrentQueue<int> EventIds { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public void AddProvider(ILoggerProvider provider)
+        {
+        }
+
+        public void Dispose()
+        {
+        }
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception,
+            Func<TState, Exception, string> formatter) => EventIds.Enqueue(eventId.Id);
     }
 }

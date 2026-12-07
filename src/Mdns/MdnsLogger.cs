@@ -24,7 +24,7 @@ internal static partial class MdnsLogger
     [LoggerMessage(EventId = 6, Level = LogLevel.Debug, Message = "Removed nic '{NicName}'.")]
     public static partial void RemovedNic(this ILogger logger, string nicName);
 
-    [LoggerMessage(EventId = 7, Level = LogLevel.Debug, Message = "Found nic '{NicName}")]
+    [LoggerMessage(EventId = 7, Level = LogLevel.Debug, Message = "Found nic '{NicName}'.")]
     public static partial void FoundNic(this ILogger logger, string nicName);
 
     [LoggerMessage(EventId = 8, Level = LogLevel.Error, Message = "Find Nics failed")]
@@ -56,4 +56,7 @@ internal static partial class MdnsLogger
 
     [LoggerMessage(EventId = 17, Level = LogLevel.Warning, Message = "Cannot watch all network changes. Some new or lost network interfaces may not be found.")]
     public static partial void NetworkChangeUnavailable(this ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 18, Level = LogLevel.Error, Message = "NetworkInterfaceDiscovered handler failed")]
+    public static partial void NetworkInterfaceDiscoveredFailed(this ILogger logger, Exception exception);
 }

@@ -56,6 +56,14 @@ public interface IMulticastService : IResolver, IDisposable
     /// <value>
     ///   Contains the network interface(s).
     /// </value>
+    /// <remarks>
+    ///   Can be called on a thread pool thread, and more than one call can run at the same time.
+    ///   <see cref="Start"/> reports all network interfaces again and raises this event again.
+    ///   So a handler that calls <see cref="Start"/> must call <see cref="Stop"/> first and must not set itself again,
+    ///   or it is called again without end.
+    ///   Exceptions thrown by the handler are logged and then ignored.
+    ///   A call that started before <see cref="Stop"/> can still run after <see cref="Stop"/> returns.
+    /// </remarks>
     public Func<NetworkInterfaceEventArgs, Task>? NetworkInterfaceDiscovered { get; set; }
 
     /// <summary>
@@ -93,7 +101,14 @@ public interface IMulticastService : IResolver, IDisposable
     ///   Watches for network changes until <see cref="Stop"/> or <see cref="IDisposable.Dispose"/> is called.
     ///   Until then, the service is not freed by the garbage collector.
     ///   <see cref="Stop"/> clears some event handlers, so set them again before the next Start.
+    ///   <para>
+    ///   When <paramref name="cancellationToken"/> is cancelled, the service stops listening
+    ///   and ignores network changes. Call <see cref="Stop"/> or <see cref="IDisposable.Dispose"/> to free the service.
+    ///   </para>
     /// </remarks>
+    /// <exception cref="ObjectDisposedException">
+    ///   When the service is disposed.
+    /// </exception>
     public Task Start(CancellationToken cancellationToken);
 
     /// <summary>
