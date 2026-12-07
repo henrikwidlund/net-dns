@@ -824,19 +824,26 @@ public class MulticastServiceTest
     [Test]
     public async Task Dispose_InDiscoveredHandler_StartThrows()
     {
-        using var mdns = new MulticastService();
-        var called = false;
-        mdns.NetworkInterfaceDiscovered = _ =>
+        var mdns = new MulticastService();
+        try
         {
-            called = true;
+            var called = false;
+            mdns.NetworkInterfaceDiscovered = _ =>
+            {
+                called = true;
+                mdns.Dispose();
+                return Task.CompletedTask;
+            };
+
+            await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+            await Assert.That(called).IsTrue();
+            await Assert.That(() => mdns.Start(TestContext.Current!.Execution.CancellationToken)).Throws<ObjectDisposedException>();
+        }
+        finally
+        {
             mdns.Dispose();
-            return Task.CompletedTask;
-        };
-
-        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
-
-        await Assert.That(called).IsTrue();
-        await Assert.That(() => mdns.Start(TestContext.Current!.Execution.CancellationToken)).Throws<ObjectDisposedException>();
+        }
     }
 
     [Test]
@@ -857,24 +864,22 @@ public class MulticastServiceTest
         MulticastService mdns = null;
         var stopInFilter = true;
         var discovered = 0;
-        Func<NetworkInterfaceEventArgs, Task> countHandler = _ =>
-        {
-            discovered++;
-            return Task.CompletedTask;
-        };
+
+        // ReSharper disable AccessToModifiedClosure
         mdns = new MulticastService(nics =>
         {
             if (stopInFilter)
             {
                 mdns!.Stop();
                 // Stop clears the handler. Set it again, so that only the session check stops the event.
-                mdns.NetworkInterfaceDiscovered = countHandler;
+                mdns.NetworkInterfaceDiscovered = CountHandler;
             }
 
             return nics;
         });
+        // ReSharper restore AccessToModifiedClosure
         using var disposable = mdns;
-        mdns.NetworkInterfaceDiscovered = countHandler;
+        mdns.NetworkInterfaceDiscovered = CountHandler;
 
         await mdns.Start(TestContext.Current!.Execution.CancellationToken);
 
@@ -884,6 +889,13 @@ public class MulticastServiceTest
         await mdns.Start(TestContext.Current!.Execution.CancellationToken);
 
         await Assert.That(discovered).IsGreaterThanOrEqualTo(1);
+        return;
+
+        Task CountHandler(NetworkInterfaceEventArgs _)
+        {
+            discovered++;
+            return Task.CompletedTask;
+        }
     }
 
     [Test]
@@ -891,14 +903,10 @@ public class MulticastServiceTest
     {
         var factory = new RecordingLoggerFactory();
         var fail = true;
+        // ReSharper disable once AccessToModifiedClosure
         using var mdns = new MulticastService(nics => fail ? throw new InvalidOperationException("test") : nics, factory);
         var discovered = 0;
-        Func<NetworkInterfaceEventArgs, Task> countHandler = _ =>
-        {
-            discovered++;
-            return Task.CompletedTask;
-        };
-        mdns.NetworkInterfaceDiscovered = countHandler;
+        mdns.NetworkInterfaceDiscovered = CountHandler;
 
         await mdns.Start(TestContext.Current!.Execution.CancellationToken);
 
@@ -909,33 +917,47 @@ public class MulticastServiceTest
         await mdns.Start(TestContext.Current!.Execution.CancellationToken);
 
         await Assert.That(discovered).IsGreaterThanOrEqualTo(1);
+        return;
+
+        Task CountHandler(NetworkInterfaceEventArgs _)
+        {
+            discovered++;
+            return Task.CompletedTask;
+        }
     }
 
     [Test]
     public async Task StopStart_InDiscoveredHandler()
     {
-        using var mdns = new MulticastService();
-        var restarted = false;
-        var discoveredAgain = false;
-        mdns.NetworkInterfaceDiscovered = async _ =>
+        var mdns = new MulticastService();
+        try
         {
-            if (restarted)
-                return;
-
-            restarted = true;
-            mdns.Stop();
-            mdns.NetworkInterfaceDiscovered = _ =>
+            var restarted = false;
+            var discoveredAgain = false;
+            mdns.NetworkInterfaceDiscovered = async _ =>
             {
-                discoveredAgain = true;
-                return Task.CompletedTask;
+                if (restarted)
+                    return;
+
+                restarted = true;
+                mdns.Stop();
+                mdns.NetworkInterfaceDiscovered = _ =>
+                {
+                    discoveredAgain = true;
+                    return Task.CompletedTask;
+                };
+                await mdns.Start(TestContext.Current!.Execution.CancellationToken);
             };
-            await mdns.Start(TestContext.Current!.Execution.CancellationToken);
-        };
 
-        await mdns.Start(TestContext.Current!.Execution.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10));
+            await mdns.Start(TestContext.Current!.Execution.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10));
 
-        await Assert.That(restarted).IsTrue();
-        await Assert.That(discoveredAgain).IsTrue();
+            await Assert.That(restarted).IsTrue();
+            await Assert.That(discoveredAgain).IsTrue();
+        }
+        finally
+        {
+            mdns.Dispose();
+        }
     }
 
     [Test]

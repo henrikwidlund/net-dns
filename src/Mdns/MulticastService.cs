@@ -55,7 +55,10 @@ public class MulticastService : IMulticastService
     /// <summary>
     ///   The multicast client.
     /// </summary>
-    private MulticastClient? _client;
+    /// <remarks>
+    ///   Changed only while holding <see cref="_lock"/>. Read without the lock, so it is volatile.
+    /// </remarks>
+    private volatile MulticastClient? _client;
 
     /// <summary>
     ///   Guards <see cref="_session"/>, <see cref="_client"/> changes and the network change handlers.
@@ -65,6 +68,9 @@ public class MulticastService : IMulticastService
     /// <summary>
     ///   The current session. <b>null</b> when the service is not started.
     /// </summary>
+    /// <remarks>
+    ///   Changed only while holding <see cref="_lock"/>. Read without the lock, so it is volatile.
+    /// </remarks>
     private volatile Session? _session;
 
     private volatile bool _disposed;
