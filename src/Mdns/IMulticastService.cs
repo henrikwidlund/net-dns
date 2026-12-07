@@ -89,13 +89,19 @@ public interface IMulticastService : IResolver, IDisposable
     /// <summary>
     ///   Start the service.
     /// </summary>
+    /// <remarks>
+    ///   Watches for network changes until <see cref="Stop"/> or <see cref="IDisposable.Dispose"/> is called.
+    ///   Until then, the service is not freed by the garbage collector.
+    ///   <see cref="Stop"/> clears some event handlers, so set them again before the next Start.
+    /// </remarks>
     public Task Start(CancellationToken cancellationToken);
 
     /// <summary>
     ///   Stop the service.
     /// </summary>
     /// <remarks>
-    ///   Clears all the event handlers.
+    ///   Clears <see cref="QueryReceived"/>, <see cref="AnswerReceived"/> and <see cref="NetworkInterfaceDiscovered"/>,
+    ///   and stops watching network changes.
     /// </remarks>
     public void Stop();
 

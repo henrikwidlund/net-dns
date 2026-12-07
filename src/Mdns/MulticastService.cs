@@ -263,11 +263,31 @@ public class MulticastService : IMulticastService
     /// <summary>
     ///   Start the service.
     /// </summary>
+    /// <remarks>
+    ///   Watches for network changes until <see cref="Stop"/> or <see cref="Dispose()"/> is called.
+    ///   Until then, the service is not freed by the garbage collector.
+    ///   <see cref="Stop"/> clears some event handlers, so set them again before the next Start.
+    /// </remarks>
     public async Task Start(CancellationToken cancellationToken)
     {
         _maxPacketSize = MaxDatagramSize - PacketOverhead;
 
         _knownNics.Clear();
+
+        // Subscribe before the first scan, so that no change is lost.
+        // Remove first, so that a second Start does not add the handlers twice.
+        try
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+        }
+        catch (Exception e) when (e is PlatformNotSupportedException or NetworkInformationException)
+        {
+            // Some platforms or sandboxes do not allow this. Work with the interfaces found at start.
+            _logger?.NetworkChangeUnavailable(e);
+        }
 
         await FindNetworkInterfaces(cancellationToken);
     }
@@ -276,24 +296,32 @@ public class MulticastService : IMulticastService
     ///   Stop the service.
     /// </summary>
     /// <remarks>
-    ///   Clears all the event handlers.
+    ///   Clears <see cref="QueryReceived"/>, <see cref="AnswerReceived"/> and <see cref="NetworkInterfaceDiscovered"/>,
+    ///   and stops watching network changes.
     /// </remarks>
     public void Stop()
     {
-        // All event handlers are cleared.
+        // Clear the event handlers that Stop documents.
         QueryReceived = null;
         AnswerReceived = null;
         NetworkInterfaceDiscovered = null;
-        if (OperatingSystem.IsWindows())
-        {
-            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
-        }
         // Stop current UDP listener
         _client?.Dispose();
         _client = null;
+        try
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        }
+        catch (Exception e) when (e is PlatformNotSupportedException or NetworkInformationException)
+        {
+            // Start could not subscribe either.
+        }
     }
 
     private void OnNetworkAddressChanged(object? sender, EventArgs e) => _ = FindNetworkInterfaces(CancellationToken.None);
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => _ = FindNetworkInterfaces(CancellationToken.None);
 
     private async Task FindNetworkInterfaces(CancellationToken cancellationToken)
     {
