@@ -27,7 +27,6 @@ public class MulticastService : IMulticastService
 
     private static readonly TimeSpan MaxLegacyUnicastTtl = TimeSpan.FromSeconds(10);
 
-    private List<NetworkInterfaceState> _knownNics = [];
     private readonly ILogger<MulticastService>? _logger;
     private int _maxPacketSize;
 
@@ -57,6 +56,23 @@ public class MulticastService : IMulticastService
     ///   The multicast client.
     /// </summary>
     private MulticastClient? _client;
+
+    /// <summary>
+    ///   Guards <see cref="_session"/>, <see cref="_client"/> changes and the network change handlers.
+    /// </summary>
+    private readonly Lock _lock = new();
+
+    /// <summary>
+    ///   The current session. <b>null</b> when the service is not started.
+    /// </summary>
+    private volatile Session? _session;
+
+    private volatile bool _disposed;
+
+    /// <summary>
+    ///   1 when a scan for a network change is queued and has not started yet.
+    /// </summary>
+    private int _scanQueued;
 
     /// <summary>
     ///   Use to send unicast IPv4 answers.
@@ -114,6 +130,14 @@ public class MulticastService : IMulticastService
     /// <value>
     ///   Contains the network interface(s).
     /// </value>
+    /// <remarks>
+    ///   Can be called on a thread pool thread, and more than one call can run at the same time.
+    ///   <see cref="Start"/> reports all network interfaces again and raises this event again.
+    ///   So a handler that calls <see cref="Start"/> must call <see cref="Stop"/> first and must not set itself again,
+    ///   or it is called again without end.
+    ///   Exceptions thrown by the handler are logged and then ignored.
+    ///   A call that started before <see cref="Stop"/> can still run after <see cref="Stop"/> returns.
+    /// </remarks>
     public Func<NetworkInterfaceEventArgs, Task>? NetworkInterfaceDiscovered { get; set; }
 
     /// <summary>
@@ -121,6 +145,8 @@ public class MulticastService : IMulticastService
     /// </summary>
     /// <param name="filter">
     ///   Multicast listener will be bound to result of filtering function.
+    ///   Can be called on a thread pool thread while the service holds a lock.
+    ///   It must not wait for other calls to this service.
     /// </param>
     /// <param name="loggerFactory">Optional logger factory.</param>
     public MulticastService(Func<IEnumerable<NetworkInterface>, IEnumerable<NetworkInterface>>? filter = null,
@@ -267,29 +293,46 @@ public class MulticastService : IMulticastService
     ///   Watches for network changes until <see cref="Stop"/> or <see cref="Dispose()"/> is called.
     ///   Until then, the service is not freed by the garbage collector.
     ///   <see cref="Stop"/> clears some event handlers, so set them again before the next Start.
+    ///   <para>
+    ///   When <paramref name="cancellationToken"/> is cancelled, the service stops listening
+    ///   and ignores network changes. Call <see cref="Stop"/> or <see cref="Dispose()"/> to free the service.
+    ///   </para>
     /// </remarks>
+    /// <exception cref="ObjectDisposedException">
+    ///   When the service is disposed.
+    /// </exception>
     public async Task Start(CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         _maxPacketSize = MaxDatagramSize - PacketOverhead;
 
-        _knownNics.Clear();
-
-        // Subscribe before the first scan, so that no change is lost.
-        // Remove first, so that a second Start does not add the handlers twice.
-        try
+        var session = new Session(cancellationToken);
+        List<NetworkInterface> added;
+        lock (_lock)
         {
-            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
-            NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
-            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
-            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
-        }
-        catch (Exception e) when (e is PlatformNotSupportedException or NetworkInformationException)
-        {
-            // Some platforms or sandboxes do not allow this. Work with the interfaces found at start.
-            _logger?.NetworkChangeUnavailable(e);
+            // Dispose can run between the first check and this lock.
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            EndSession();
+            _session = session;
+
+            // Subscribe before the first scan, so that no change is lost.
+            // The handlers do not take _lock on the calling thread, so this cannot deadlock.
+            try
+            {
+                NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            }
+            catch (Exception e) when (e is PlatformNotSupportedException or NetworkInformationException)
+            {
+                // Some platforms or sandboxes do not allow this. Work with the interfaces found at start.
+                _logger?.NetworkChangeUnavailable(e);
+            }
+
+            added = FindNetworkInterfaces(session);
         }
 
-        await FindNetworkInterfaces(cancellationToken);
+        await RaiseNetworkInterfaceDiscovered(session, added);
     }
 
     /// <summary>
@@ -305,7 +348,19 @@ public class MulticastService : IMulticastService
         QueryReceived = null;
         AnswerReceived = null;
         NetworkInterfaceDiscovered = null;
-        // Stop current UDP listener
+        lock (_lock)
+        {
+            EndSession();
+        }
+    }
+
+    /// <summary>
+    ///   Ends the current session, removes the network change handlers and stops the current UDP listener.
+    ///   Must be called while holding <see cref="_lock"/>.
+    /// </summary>
+    private void EndSession()
+    {
+        _session = null;
         _client?.Dispose();
         _client = null;
         try
@@ -319,54 +374,97 @@ public class MulticastService : IMulticastService
         }
     }
 
-    private void OnNetworkAddressChanged(object? sender, EventArgs e) => _ = FindNetworkInterfaces(CancellationToken.None);
+    private void OnNetworkAddressChanged(object? sender, EventArgs e) => QueueNetworkChange();
 
-    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => _ = FindNetworkInterfaces(CancellationToken.None);
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => QueueNetworkChange();
 
-    private async Task FindNetworkInterfaces(CancellationToken cancellationToken)
+    /// <summary>
+    ///   Handles a network change on the thread pool.
+    ///   NetworkChange can hold its own lock while it calls the handlers, so taking <see cref="_lock"/> here could deadlock with <see cref="Start"/>.
+    ///   Only one scan is queued at a time. Changes that come before it starts are handled by the same scan.
+    /// </summary>
+    private void QueueNetworkChange()
     {
-        _logger?.FindingNetworkInterfaces();
+        if (Interlocked.Exchange(ref _scanQueued, 1) == 0)
+            ThreadPool.QueueUserWorkItem(static service => service.OnNetworkChange(), this, preferLocal: false);
+    }
+
+    private void OnNetworkChange()
+    {
+        // Reset before the scan, so that a change during the scan queues a new scan.
+        Interlocked.Exchange(ref _scanQueued, 0);
 
         try
         {
-            List<NetworkInterfaceState> currentNics = [];
+            Session? session;
+            List<NetworkInterface> added;
+            lock (_lock)
+            {
+                session = _session;
+                if (session is null || session.CancellationToken.IsCancellationRequested)
+                    return;
+
+                added = FindNetworkInterfaces(session);
+            }
+
+            _ = RaiseNetworkInterfaceDiscovered(session, added);
+        }
+        catch
+        {
+            // This runs on the thread pool. An exception here, for example from a failing logger,
+            // must not end the process.
+        }
+    }
+
+    /// <summary>
+    ///   Finds new and lost network interfaces and creates a new client when the interfaces or their addresses changed.
+    ///   Must be called while holding <see cref="_lock"/>.
+    /// </summary>
+    /// <returns>The new network interfaces. Empty if the scan fails or the session ended.</returns>
+    private List<NetworkInterface> FindNetworkInterfaces(Session session)
+    {
+        List<NetworkInterface> added = [];
+        try
+        {
+            _logger?.FindingNetworkInterfaces();
+
+            List<NetworkInterfaceState> current = [];
             foreach (var nic in GetNetworkInterfaces())
             {
                 // The interface can go away between the two calls. Then it is not used now.
                 if (TryGetLocalAddresses(nic, out var addresses))
-                    currentNics.Add(new NetworkInterfaceState(nic, addresses));
+                    current.Add(new NetworkInterfaceState(nic, addresses));
             }
 
-            List<NetworkInterface> newNics = [];
-            List<NetworkInterface> oldNics = [];
-            var changed = CompareNetworkInterfaces(_knownNics, currentNics, newNics, oldNics);
+            List<NetworkInterface> removed = [];
+            var changed = CompareNetworkInterfaces(session.KnownNics, current, added, removed);
 
-            foreach (var nic in oldNics)
+            foreach (var nic in removed)
                 _logger?.RemovedNic(nic.Name);
 
-            foreach (var nic in newNics)
+            foreach (var nic in added)
                 _logger?.FoundNic(nic.Name);
 
             // Only create client if something has changed.
             if (changed)
             {
-                var nics = currentNics.ConvertAll(static state => state.Nic);
+                var nics = current.ConvertAll(static state => state.Nic);
+                var client = new MulticastClient(UseIpv4, UseIpv6, _networkInterfacesFilter?.Invoke(nics) ?? nics, session.CancellationToken, _loggerFactory?.CreateLogger<MulticastClient>());
+                client.MessageReceived += OnDnsMessage;
+
+                // The filter and the logger are user code and can call Stop or Start.
+                if (session != _session)
+                {
+                    client.Dispose();
+                    return [];
+                }
+
                 _client?.Dispose();
-                _client = new MulticastClient(UseIpv4, UseIpv6, _networkInterfacesFilter?.Invoke(nics) ?? nics, cancellationToken, _loggerFactory?.CreateLogger<MulticastClient>());
-                _client.MessageReceived += OnDnsMessage;
+                _client = client;
             }
 
             // Set after the client is created. If that fails, the next network change tries again.
-            _knownNics = currentNics;
-
-            // Tell others.
-            if (newNics.Count > 0 && NetworkInterfaceDiscovered is not null)
-            {
-                await NetworkInterfaceDiscovered(new NetworkInterfaceEventArgs
-                {
-                    NetworkInterfaces = newNics
-                });
-            }
+            session.KnownNics = current;
 
             // Magic from @eshvatskyi
             //
@@ -375,15 +473,52 @@ public class MulticastService : IMulticastService
             // so no event). Rebinding fixes this.
             //
             // Do magic only on Windows.
-            if (OperatingSystem.IsWindows())
+            // Both events use the same listener, so both handlers are removed and added again.
+            // Skip it if user code (filter or logger) ended the session.
+            if (OperatingSystem.IsWindows() && session == _session)
             {
-                NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
-                NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                try
+                {
+                    NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+                    NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+                    NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                    NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+                }
+                catch (Exception e) when (e is PlatformNotSupportedException or NetworkInformationException)
+                {
+                    // The scan result is still valid, so the new interfaces are still reported.
+                    _logger?.NetworkChangeUnavailable(e);
+                }
             }
         }
         catch (Exception e)
         {
             _logger?.FindNicsFailed(e);
+            return [];
+        }
+
+        return added;
+    }
+
+    /// <summary>
+    ///   Raises <see cref="NetworkInterfaceDiscovered"/> if <paramref name="session"/> is still the current session.
+    ///   Must be called without holding <see cref="_lock"/>, so that the handler can call <see cref="Start"/> or <see cref="Stop"/>.
+    /// </summary>
+    private async Task RaiseNetworkInterfaceDiscovered(Session session, List<NetworkInterface> added)
+    {
+        if (added.Count == 0 || session != _session || NetworkInterfaceDiscovered is not { } handler)
+            return;
+
+        try
+        {
+            await handler(new NetworkInterfaceEventArgs
+            {
+                NetworkInterfaces = added
+            });
+        }
+        catch (Exception e)
+        {
+            _logger?.NetworkInterfaceDiscoveredFailed(e);
         }
     }
 
@@ -399,6 +534,19 @@ public class MulticastService : IMulticastService
             addresses = [];
             return false;
         }
+    }
+
+    /// <summary>
+    ///   The state of one <see cref="Start"/> call. It ends when <see cref="Stop"/>, <see cref="Start"/> or <see cref="Dispose()"/> is called.
+    /// </summary>
+    private sealed class Session(CancellationToken cancellationToken)
+    {
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+
+        /// <summary>
+        ///   The network interfaces from the last scan. Only used while holding <see cref="_lock"/>.
+        /// </summary>
+        public List<NetworkInterfaceState> KnownNics { get; set; } = [];
     }
 
     /// <summary>
@@ -745,9 +893,10 @@ public class MulticastService : IMulticastService
         if (remoteEndPoint == null)
         {
             // Standard multicast response
-            if (_client != null)
+            var client = _client;
+            if (client != null)
             {
-                await _client.SendAsync(packet);
+                await client.SendAsync(packet);
             }
         }
         // Unicast response
@@ -871,6 +1020,8 @@ public class MulticastService : IMulticastService
     {
         if (!disposing)
             return;
+
+        _disposed = true;
 
         //Dispose of the clients
         _unicastClientIp4?.Dispose();

@@ -813,6 +813,132 @@ public class MulticastServiceTest
     }
 
     [Test]
+    public async Task Start_AfterDispose_Throws()
+    {
+        var mdns = new MulticastService();
+        mdns.Dispose();
+
+        await Assert.That(() => mdns.Start(TestContext.Current!.Execution.CancellationToken)).Throws<ObjectDisposedException>();
+    }
+
+    [Test]
+    public async Task Dispose_InDiscoveredHandler_StartThrows()
+    {
+        using var mdns = new MulticastService();
+        var called = false;
+        mdns.NetworkInterfaceDiscovered = _ =>
+        {
+            called = true;
+            mdns.Dispose();
+            return Task.CompletedTask;
+        };
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(called).IsTrue();
+        await Assert.That(() => mdns.Start(TestContext.Current!.Execution.CancellationToken)).Throws<ObjectDisposedException>();
+    }
+
+    [Test]
+    public async Task DiscoveredHandlerError_IsLogged()
+    {
+        var factory = new RecordingLoggerFactory();
+        using var mdns = new MulticastService(loggerFactory: factory);
+        mdns.NetworkInterfaceDiscovered = _ => throw new InvalidOperationException("test");
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(factory.EventIds).Contains(18);
+    }
+
+    [Test]
+    public async Task StopInFilter_NoDiscovered_NextStartWorks()
+    {
+        MulticastService mdns = null;
+        var stopInFilter = true;
+        var discovered = 0;
+        Func<NetworkInterfaceEventArgs, Task> countHandler = _ =>
+        {
+            discovered++;
+            return Task.CompletedTask;
+        };
+        mdns = new MulticastService(nics =>
+        {
+            if (stopInFilter)
+            {
+                mdns!.Stop();
+                // Stop clears the handler. Set it again, so that only the session check stops the event.
+                mdns.NetworkInterfaceDiscovered = countHandler;
+            }
+
+            return nics;
+        });
+        using var disposable = mdns;
+        mdns.NetworkInterfaceDiscovered = countHandler;
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(discovered).IsEqualTo(0);
+
+        stopInFilter = false;
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(discovered).IsGreaterThanOrEqualTo(1);
+    }
+
+    [Test]
+    public async Task FilterThrows_Logged_NextStartWorks()
+    {
+        var factory = new RecordingLoggerFactory();
+        var fail = true;
+        using var mdns = new MulticastService(nics => fail ? throw new InvalidOperationException("test") : nics, factory);
+        var discovered = 0;
+        Func<NetworkInterfaceEventArgs, Task> countHandler = _ =>
+        {
+            discovered++;
+            return Task.CompletedTask;
+        };
+        mdns.NetworkInterfaceDiscovered = countHandler;
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(factory.EventIds).Contains(8);
+        await Assert.That(discovered).IsEqualTo(0);
+
+        fail = false;
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(discovered).IsGreaterThanOrEqualTo(1);
+    }
+
+    [Test]
+    public async Task StopStart_InDiscoveredHandler()
+    {
+        using var mdns = new MulticastService();
+        var restarted = false;
+        var discoveredAgain = false;
+        mdns.NetworkInterfaceDiscovered = async _ =>
+        {
+            if (restarted)
+                return;
+
+            restarted = true;
+            mdns.Stop();
+            mdns.NetworkInterfaceDiscovered = _ =>
+            {
+                discoveredAgain = true;
+                return Task.CompletedTask;
+            };
+            await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+        };
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10));
+
+        await Assert.That(restarted).IsTrue();
+        await Assert.That(discoveredAgain).IsTrue();
+    }
+
+    [Test]
     public async Task Logger_IsUsed()
     {
         var factory = new RecordingLoggerFactory();
