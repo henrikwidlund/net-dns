@@ -24,6 +24,82 @@ public class MulticastServiceTest
     }
 
     [Test]
+    public async Task StartTwice_DiscoversTwice()
+    {
+        using var mdns = new MulticastService();
+        var count = 0;
+        mdns.NetworkInterfaceDiscovered = _ =>
+        {
+            count++;
+            return Task.CompletedTask;
+        };
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+        mdns.Stop();
+
+        // Each Start sees all interfaces as new.
+        await Assert.That(count).IsGreaterThanOrEqualTo(2);
+    }
+
+    [Test]
+    public async Task Stop_Dispose_WithoutStart()
+    {
+        var mdns = new MulticastService();
+
+        await Assert.That(() =>
+        {
+            mdns.Stop();
+            mdns.Dispose();
+        }).ThrowsNothing();
+    }
+
+    [Test]
+    public async Task StartStopStart_DiscoversAgain()
+    {
+        using var mdns = new MulticastService();
+        var first = 0;
+        var second = 0;
+
+        mdns.NetworkInterfaceDiscovered = _ =>
+        {
+            first++;
+            return Task.CompletedTask;
+        };
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+        mdns.Stop();
+
+        mdns.NetworkInterfaceDiscovered = _ =>
+        {
+            second++;
+            return Task.CompletedTask;
+        };
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+        mdns.Stop();
+
+        await Assert.That(first).IsGreaterThanOrEqualTo(1);
+        await Assert.That(second).IsGreaterThanOrEqualTo(1);
+    }
+
+    [Test]
+    public async Task Stop_InDiscoveredHandler()
+    {
+        using var mdns = new MulticastService();
+        var called = false;
+        mdns.NetworkInterfaceDiscovered = _ =>
+        {
+            called = true;
+            mdns.Stop();
+            return Task.CompletedTask;
+        };
+
+        await mdns.Start(TestContext.Current!.Execution.CancellationToken);
+
+        await Assert.That(called).IsTrue();
+        await Assert.That(mdns.NetworkInterfaceDiscovered).IsNull();
+    }
+
+    [Test]
     public async Task StartStop()
     {
         await Assert.That((Func<Task>)Action).IsCompletedSuccessfully();

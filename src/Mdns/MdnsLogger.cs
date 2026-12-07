@@ -53,4 +53,7 @@ internal static partial class MdnsLogger
 
     [LoggerMessage(EventId = 15, Level = LogLevel.Trace, Message = "{@Message}")]
     public static partial void SendingQueryAnswer(this ILogger logger, Message message);
+
+    [LoggerMessage(EventId = 17, Level = LogLevel.Warning, Message = "Cannot watch all network changes. Some new or lost network interfaces may not be found.")]
+    public static partial void NetworkChangeUnavailable(this ILogger logger, Exception exception);
 }
