@@ -823,6 +823,158 @@ public class MulticastServiceTest
         await Assert.That(factory.EventIds).Contains(9);
     }
 
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressRemoved()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1", "fe80::1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "10.0.0.1")];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, [], [])).IsTrue();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_ScopeIdChanged()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "fe80::1%1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "fe80::1%2")];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, [], [])).IsTrue();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_NoChange()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a"), Nic("b")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a"), Nic("b")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsFalse();
+
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed).IsEmpty();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_SingleUnchanged()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsFalse();
+
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed).IsEmpty();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddedAndRemoved()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a"), Nic("b")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("b"), Nic("c")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["c"]);
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_FromAndToEmpty()
+    {
+        List<MulticastService.NetworkInterfaceState> nics = [Nic("a"), Nic("b")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces([], nics, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["a", "b"]);
+        await Assert.That(removed).IsEmpty();
+
+        added.Clear();
+        await Assert.That(MulticastService.CompareNetworkInterfaces(nics, [], added, removed)).IsTrue();
+
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a", "b"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AllReplaced()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("b")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["b"]);
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_IdIsCaseSensitive()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("A")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        await Assert.That(MulticastService.CompareNetworkInterfaces(known, current, added, removed)).IsTrue();
+
+        await Assert.That(added.Select(static n => n.Id)).IsEquivalentTo(["A"]);
+        await Assert.That(removed.Select(static n => n.Id)).IsEquivalentTo(["a"]);
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressChanged()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "10.0.0.2")];
+        List<NetworkInterface> added = [];
+        List<NetworkInterface> removed = [];
+
+        var changed = MulticastService.CompareNetworkInterfaces(known, current, added, removed);
+
+        await Assert.That(changed).IsTrue();
+        await Assert.That(added).IsEmpty();
+        await Assert.That(removed).IsEmpty();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressOrderIgnored()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1", "fe80::1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "fe80::1", "10.0.0.1")];
+
+        var changed = MulticastService.CompareNetworkInterfaces(known, current, [], []);
+
+        await Assert.That(changed).IsFalse();
+    }
+
+    [Test]
+    public async Task CompareNetworkInterfaces_AddressAdded()
+    {
+        List<MulticastService.NetworkInterfaceState> known = [Nic("a", "10.0.0.1")];
+        List<MulticastService.NetworkInterfaceState> current = [Nic("a", "10.0.0.1", "fe80::1")];
+
+        var changed = MulticastService.CompareNetworkInterfaces(known, current, [], []);
+
+        await Assert.That(changed).IsTrue();
+    }
+
+    private static MulticastService.NetworkInterfaceState Nic(string id, params string[] addresses) =>
+        new(new FakeNic(id), Array.ConvertAll(addresses, IPAddress.Parse));
+
+    private sealed class FakeNic(string id) : NetworkInterface
+    {
+        public override string Id => id;
+    }
+
     private sealed class RecordingLoggerFactory : ILoggerFactory, ILogger
     {
         public ConcurrentQueue<int> EventIds { get; } = new();

@@ -53,6 +53,10 @@
     </ItemGroup>
     
     <ItemGroup>
+        <InternalsVisibleTo Include="Mdns.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
         <ProjectReference Include="..\Dns\Dns.csproj" />
         <None Include="..\..\README.md" Pack="true" PackagePath="\" />
     </ItemGroup>

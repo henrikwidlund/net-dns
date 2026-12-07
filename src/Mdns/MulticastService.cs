@@ -27,7 +27,7 @@ public class MulticastService : IMulticastService
 
     private static readonly TimeSpan MaxLegacyUnicastTtl = TimeSpan.FromSeconds(10);
 
-    private List<NetworkInterface> _knownNics = [];
+    private List<NetworkInterfaceState> _knownNics = [];
     private readonly ILogger<MulticastService>? _logger;
     private int _maxPacketSize;
 
@@ -329,34 +329,35 @@ public class MulticastService : IMulticastService
 
         try
         {
-            var currentNics = GetNetworkInterfaces().ToList();
-
-            var newNics = new List<NetworkInterface>();
-            var oldNics = new List<NetworkInterface>();
-
-            foreach (var nic in _knownNics.Where(k => currentNics.TrueForAll(n => k.Id.Equals(n.Id, StringComparison.Ordinal))))
+            List<NetworkInterfaceState> currentNics = [];
+            foreach (var nic in GetNetworkInterfaces())
             {
-                oldNics.Add(nic);
+                // The interface can go away between the two calls. Then it is not used now.
+                if (TryGetLocalAddresses(nic, out var addresses))
+                    currentNics.Add(new NetworkInterfaceState(nic, addresses));
+            }
 
+            List<NetworkInterface> newNics = [];
+            List<NetworkInterface> oldNics = [];
+            var changed = CompareNetworkInterfaces(_knownNics, currentNics, newNics, oldNics);
+
+            foreach (var nic in oldNics)
                 _logger?.RemovedNic(nic.Name);
-            }
 
-            foreach (var nic in currentNics.Where(nic => _knownNics.TrueForAll(k => k.Id.Equals(nic.Id, StringComparison.Ordinal))))
-            {
-                newNics.Add(nic);
-
+            foreach (var nic in newNics)
                 _logger?.FoundNic(nic.Name);
-            }
-
-            _knownNics = currentNics;
 
             // Only create client if something has changed.
-            if (newNics.Count > 0 || oldNics.Count > 0)
+            if (changed)
             {
+                var nics = currentNics.ConvertAll(static state => state.Nic);
                 _client?.Dispose();
-                _client = new MulticastClient(UseIpv4, UseIpv6, _networkInterfacesFilter?.Invoke(_knownNics) ?? _knownNics, cancellationToken, _loggerFactory?.CreateLogger<MulticastClient>());
+                _client = new MulticastClient(UseIpv4, UseIpv6, _networkInterfacesFilter?.Invoke(nics) ?? nics, cancellationToken, _loggerFactory?.CreateLogger<MulticastClient>());
                 _client.MessageReceived += OnDnsMessage;
             }
+
+            // Set after the client is created. If that fails, the next network change tries again.
+            _knownNics = currentNics;
 
             // Tell others.
             if (newNics.Count > 0 && NetworkInterfaceDiscovered is not null)
@@ -383,6 +384,103 @@ public class MulticastService : IMulticastService
         catch (Exception e)
         {
             _logger?.FindNicsFailed(e);
+        }
+    }
+
+    private static bool TryGetLocalAddresses(NetworkInterface nic, out IPAddress[] addresses)
+    {
+        try
+        {
+            addresses = MulticastClient.GetNetworkInterfaceLocalAddresses(nic).ToArray();
+            return true;
+        }
+        catch (NetworkInformationException)
+        {
+            addresses = [];
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///   A network interface and the local addresses that the client uses for it.
+    /// </summary>
+    internal readonly struct NetworkInterfaceState(NetworkInterface nic, IPAddress[] addresses)
+    {
+        public NetworkInterface Nic { get; } = nic;
+
+        public IPAddress[] Addresses { get; } = addresses;
+    }
+
+    /// <summary>
+    ///   Compares two lists of network interfaces by <see cref="NetworkInterface.Id"/> and by their addresses.
+    /// </summary>
+    /// <param name="known">The interfaces from the last scan.</param>
+    /// <param name="current">The interfaces from this scan.</param>
+    /// <param name="added">Receives the interfaces in <paramref name="current"/> that are not in <paramref name="known"/>. The list is not cleared.</param>
+    /// <param name="removed">Receives the interfaces in <paramref name="known"/> that are not in <paramref name="current"/>. The list is not cleared.</param>
+    /// <returns>
+    ///   <b>true</b> if an interface was added or removed, or if an interface with the same Id has other addresses.
+    /// </returns>
+    internal static bool CompareNetworkInterfaces(List<NetworkInterfaceState> known, List<NetworkInterfaceState> current,
+        List<NetworkInterface> added, List<NetworkInterface> removed)
+    {
+        var changed = false;
+
+        foreach (var k in known)
+        {
+            if (IndexOfId(current, k.Nic.Id) < 0)
+            {
+                removed.Add(k.Nic);
+                changed = true;
+            }
+        }
+
+        foreach (var n in current)
+        {
+            var index = IndexOfId(known, n.Nic.Id);
+            if (index < 0)
+            {
+                added.Add(n.Nic);
+                changed = true;
+            }
+            else if (!SameAddresses(known[index].Addresses, n.Addresses))
+            {
+                changed = true;
+            }
+        }
+
+        return changed;
+
+        static int IndexOfId(List<NetworkInterfaceState> nics, string id)
+        {
+            for (var i = 0; i < nics.Count; i++)
+            {
+                if (string.Equals(nics[i].Nic.Id, id, StringComparison.Ordinal))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        // Order does not matter. The lists are short, so a loop is fast enough.
+        static bool SameAddresses(IPAddress[] a, IPAddress[] b)
+        {
+            if (a.Length != b.Length)
+                return false;
+
+            foreach (var address in a)
+            {
+                if (Array.IndexOf(b, address) < 0)
+                    return false;
+            }
+
+            foreach (var address in b)
+            {
+                if (Array.IndexOf(a, address) < 0)
+                    return false;
+            }
+
+            return true;
         }
     }
 

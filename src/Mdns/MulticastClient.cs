@@ -166,7 +166,10 @@ internal class MulticastClient : IDisposable
         }
     }
 
-    private static IEnumerable<IPAddress> GetNetworkInterfaceLocalAddresses(NetworkInterface nic)
+    /// <summary>
+    ///   Gets the addresses of <paramref name="nic"/> that the client uses: IPv4 and IPv6 link-local.
+    /// </summary>
+    internal static IEnumerable<IPAddress> GetNetworkInterfaceLocalAddresses(NetworkInterface nic)
     {
         return nic
                 .GetIPProperties()
