@@ -56,9 +56,12 @@ public class MulticastService : IMulticastService
     ///   The multicast client.
     /// </summary>
     /// <remarks>
-    ///   Changed only while holding <see cref="_lock"/>. Read without the lock, so it is volatile.
+    ///   Changed only while holding <see cref="_lock"/>. <see cref="SendAsync"/> reads it without the lock on purpose.
+    ///   A send that runs at the same time as <see cref="Stop"/> or a new client can fail on some or all interfaces.
+    ///   The error is caught and logged, and that message is lost. A new send of the same message within one second
+    ///   is seen as a duplicate and dropped.
     /// </remarks>
-    private volatile MulticastClient? _client;
+    private MulticastClient? _client;
 
     /// <summary>
     ///   Guards <see cref="_session"/>, <see cref="_client"/> changes and the network change handlers.
@@ -899,6 +902,7 @@ public class MulticastService : IMulticastService
         if (remoteEndPoint == null)
         {
             // Standard multicast response
+            // ReSharper disable once InconsistentlySynchronizedField
             var client = _client;
             if (client != null)
             {
