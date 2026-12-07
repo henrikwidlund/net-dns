@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -8,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Makaretu.Dns;
+
+using Microsoft.Extensions.Logging;
 
 namespace Makaretu.Mdns;
 
@@ -807,5 +810,38 @@ public class MulticastServiceTest
         await mdns.OnDnsMessage(udp);
 
         await Assert.That(malformedMessage).IsEqualTo(msg);
+    }
+
+    [Test]
+    public async Task Logger_IsUsed()
+    {
+        var factory = new RecordingLoggerFactory();
+        using var mdns = new MulticastService(loggerFactory: factory);
+
+        await mdns.OnDnsMessage(new UdpReceiveResult([0xff], new IPEndPoint(IPAddress.Loopback, 5353)));
+
+        await Assert.That(factory.EventIds).Contains(9);
+    }
+
+    private sealed class RecordingLoggerFactory : ILoggerFactory, ILogger
+    {
+        public ConcurrentQueue<int> EventIds { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public void AddProvider(ILoggerProvider provider)
+        {
+        }
+
+        public void Dispose()
+        {
+        }
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception,
+            Func<TState, Exception, string> formatter) => EventIds.Enqueue(eventId.Id);
     }
 }

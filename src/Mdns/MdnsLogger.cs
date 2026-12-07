@@ -24,7 +24,7 @@ internal static partial class MdnsLogger
     [LoggerMessage(EventId = 6, Level = LogLevel.Debug, Message = "Removed nic '{NicName}'.")]
     public static partial void RemovedNic(this ILogger logger, string nicName);
 
-    [LoggerMessage(EventId = 7, Level = LogLevel.Debug, Message = "Found nic '{NicName}")]
+    [LoggerMessage(EventId = 7, Level = LogLevel.Debug, Message = "Found nic '{NicName}'.")]
     public static partial void FoundNic(this ILogger logger, string nicName);
 
     [LoggerMessage(EventId = 8, Level = LogLevel.Error, Message = "Find Nics failed")]

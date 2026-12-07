@@ -126,7 +126,7 @@ public class MulticastService : IMulticastService
     public MulticastService(Func<IEnumerable<NetworkInterface>, IEnumerable<NetworkInterface>>? filter = null,
         ILoggerFactory? loggerFactory = null)
     {
-        _logger = _loggerFactory?.CreateLogger<MulticastService>();
+        _logger = loggerFactory?.CreateLogger<MulticastService>();
         _networkInterfacesFilter = filter;
         _loggerFactory = loggerFactory;
 
