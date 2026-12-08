@@ -30,12 +30,18 @@ internal class MulticastClient : IDisposable
 
     private readonly List<UdpClient> _receivers;
     private readonly ConcurrentDictionary<IPAddress, UdpClient> _senders = new();
+    private readonly CancellationTokenSource _cancellationTokenSource;
+    private readonly CancellationToken _cancellationToken;
 
     public Func<UdpReceiveResult, Task>? MessageReceived { get; set; }
 
     public MulticastClient(bool useIPv4, bool useIpv6, IEnumerable<NetworkInterface> nics, CancellationToken cancellationToken, ILogger<MulticastClient>? logger = null)
     {
         _logger = logger;
+        // Linked to the caller's token so stopping the client also
+        // cancels the in-flight sends and receives.
+        _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _cancellationToken = _cancellationTokenSource.Token;
         // Set up the receivers.
         _receivers = [];
 
@@ -115,7 +121,7 @@ internal class MulticastClient : IDisposable
         // Start listening for messages.
         foreach (var r in _receivers)
         {
-            _ = Listen(r, cancellationToken);
+            _ = Listen(r, _cancellationToken);
         }
     }
 
@@ -127,8 +133,13 @@ internal class MulticastClient : IDisposable
             {
                 var endpoint = sender.Key.AddressFamily == AddressFamily.InterNetwork ? MdnsEndpointIp4 : MdnsEndpointIp6;
                 await sender.Value.SendAsync(
-                    message, message.Length,
-                    endpoint);
+                    message,
+                    endpoint,
+                    _cancellationToken);
+            }
+            catch (Exception) when (_cancellationToken.IsCancellationRequested)
+            {
+                // Ignore: the client is stopping.
             }
             catch (Exception e)
             {
@@ -192,6 +203,11 @@ internal class MulticastClient : IDisposable
         {
             MessageReceived = null;
 
+            // Cancel first so the pending receives fail with a
+            // cancellation the listeners recognise, instead of
+            // surfacing as a SocketException / ReceiverFailure.
+            _cancellationTokenSource.Cancel();
+
             foreach (var receiver in _receivers)
             {
                 try
@@ -205,6 +221,7 @@ internal class MulticastClient : IDisposable
             }
             _receivers.Clear();
             _senders.Clear();
+            _cancellationTokenSource.Dispose();
         }
 
         _disposedValue = true;
