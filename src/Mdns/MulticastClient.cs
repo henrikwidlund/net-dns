@@ -38,10 +38,6 @@ internal class MulticastClient : IDisposable
     public MulticastClient(bool useIPv4, bool useIpv6, IEnumerable<NetworkInterface> nics, CancellationToken cancellationToken, ILogger<MulticastClient>? logger = null)
     {
         _logger = logger;
-        // Linked to the caller's token so stopping the client also
-        // cancels the in-flight sends and receives.
-        _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _cancellationToken = _cancellationTokenSource.Token;
         // Set up the receivers.
         _receivers = [];
 
@@ -117,6 +113,11 @@ internal class MulticastClient : IDisposable
                 sender.Dispose();
             }
         }
+
+        // Linked to the caller's token so stopping the client also
+        // cancels the in-flight sends and receives.
+        _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _cancellationToken = _cancellationTokenSource.Token;
 
         // Start listening for messages.
         foreach (var r in _receivers)
@@ -203,9 +204,7 @@ internal class MulticastClient : IDisposable
         {
             MessageReceived = null;
 
-            // Cancel first so the pending receives fail with a
-            // cancellation the listeners recognise, instead of
-            // surfacing as a SocketException / ReceiverFailure.
+            // Cancel first so that pending receives end as a cancellation.
             _cancellationTokenSource.Cancel();
 
             foreach (var receiver in _receivers)
